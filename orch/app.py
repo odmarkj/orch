@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from rich.markup import escape as escape_markup
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
@@ -510,7 +511,7 @@ class SessionPickerScreen(ModalScreen):
     }
     SessionPickerScreen ListView {
         height: auto;
-        max-height: 24;
+        max-height: 36;
     }
     """
 
@@ -535,10 +536,20 @@ class SessionPickerScreen(ModalScreen):
                     tag = f"[magenta]w[/] [dim]{e.branch or '?'}[/]"
                 else:
                     tag = "[green]c[/] [dim]root[/]"
-                line = (
+                prefix = (
                     f"{tag}  [dim]{_age_str(e.mtime):>3} · "
-                    f"{e.session_id[:8]}[/]  {e.summary}"
+                    f"{e.session_id[:8]}[/]  "
                 )
+                summary = escape_markup(e.summary)
+                if e.title:
+                    # Window name first (what you recognise a long-running
+                    # session by), the opening message dimmed beneath it.
+                    line = (
+                        f"{prefix}[b]{escape_markup(e.title)}[/b]\n"
+                        f"    [dim]{summary}[/]"
+                    )
+                else:
+                    line = f"{prefix}{summary}"
                 items.append(ListItem(Label(line, markup=True)))
             yield ListView(*items, id="session-list")
 

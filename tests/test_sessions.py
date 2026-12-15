@@ -90,3 +90,75 @@ def test_list_resumable_sessions_finds_worktree_session_with_dotted_path(
     assert entry.kind == "worktree"
     assert entry.summary == "hello from the worktree"
     assert entry.cwd == wt_path
+
+
+# ── Session titles (the name Claude Code shows on the window) ─────────────────
+
+def _jl(obj) -> str:
+    return json.dumps(obj) + "\n"
+
+
+def _user(text: str) -> str:
+    return _jl({"type": "user", "message": {"content": [{"type": "text", "text": text}]}})
+
+
+def test_session_title_reads_ai_title(tmp_path):
+    p = tmp_path / "s.jsonl"
+    p.write_text(
+        _user("can you look at this blade")
+        + _jl({"type": "ai-title", "aiTitle": "Delrin RC blade design for Carvera"})
+    )
+    assert sessions_mod._session_title(p) == "Delrin RC blade design for Carvera"
+
+
+def test_custom_title_beats_ai_title_and_latest_wins(tmp_path):
+    p = tmp_path / "s.jsonl"
+    p.write_text(
+        _jl({"type": "custom-title", "customTitle": "old name"})
+        + _jl({"type": "ai-title", "aiTitle": "AI name"})
+        + _jl({"type": "custom-title", "customTitle": "My rename"})
+        + _jl({"type": "ai-title", "aiTitle": "Later AI name"})
+    )
+    assert sessions_mod._session_title(p) == "My rename"
+
+
+def test_session_title_found_in_tail_of_large_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(sessions_mod, "_TITLE_TAIL_BYTES", 200)
+    p = tmp_path / "s.jsonl"
+    p.write_text(
+        _user("first") + _user("x" * 2000)
+        + _jl({"type": "ai-title", "aiTitle": "Tail title"})
+    )
+    assert sessions_mod._session_title(p) == "Tail title"
+
+
+def test_session_title_falls_back_to_head_of_large_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(sessions_mod, "_TITLE_TAIL_BYTES", 200)
+    p = tmp_path / "s.jsonl"
+    p.write_text(
+        _jl({"type": "ai-title", "aiTitle": "Head title"})
+        + "".join(_user("y" * 300) for _ in range(5))
+    )
+    assert sessions_mod._session_title(p) == "Head title"
+
+
+def test_session_title_empty_when_absent(tmp_path):
+    p = tmp_path / "s.jsonl"
+    p.write_text(_user("hello"))
+    assert sessions_mod._session_title(p) == ""
+
+
+def test_list_resumable_sessions_carries_title(tmp_path, monkeypatch):
+    projects_base = tmp_path / ".claude" / "projects"
+    monkeypatch.setattr(sessions_mod, "_projects_base", lambda: projects_base)
+    monkeypatch.setattr(state, "list_worktrees", lambda project=None: [])
+    project_path = tmp_path / "Apps" / "demo"
+    project_path.mkdir(parents=True)
+    d = projects_base / claude_project_dirname(project_path)
+    d.mkdir(parents=True)
+    (d / "sess-1.jsonl").write_text(
+        _user("first sentence") + _jl({"type": "ai-title", "aiTitle": "Dual 4K camera capture test plan"})
+    )
+    [entry] = list_resumable_sessions(Project(path=project_path))
+    assert entry.summary == "first sentence"
+    assert entry.title == "Dual 4K camera capture test plan"
