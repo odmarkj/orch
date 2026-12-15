@@ -156,6 +156,29 @@ Install once on the host: `orch serial install`. It provisions its own venv
 agent with `RunAtLoad`/`KeepAlive`, and comes back by itself after a reboot
 or a replug. The VM side needs nothing installed — the client is stdlib-only.
 
+**Merging a serialsvc fix to `main` does not ship it.** The launchd agent is
+a long-running Python process; it has the old module objects in memory and
+has no reason to re-`import` anything just because the files under it on
+disk changed. After `git pull`ing a serialsvc change on the host, pick the
+command that matches what changed:
+
+- Source-only change (the common case — a bugfix in `server.py`/`client.py`/
+  `manage.py` with no new dependency): `orch serial restart`. It
+  `launchctl kickstart -k`s the agent, which re-execs
+  `python -m orch.serialsvc run` and re-imports everything fresh. This is
+  enough on its own; there is no need to reinstall.
+- `VENV_PACKAGES` changed (a pyserial/esptool version bump) or the plist
+  itself needs regenerating (env vars, ports): `orch serial install
+  --upgrade`. It re-provisions the venv (`pip install --upgrade`) and
+  reloads the launchd agent, which also restarts it — so this subsumes
+  `restart` but costs a pip resolve for cases that don't need one.
+
+`orch serial doctor` cannot tell you which of these you need, or that you
+need either — it checks the *files on disk* are importable and the agent is
+*loaded*, not which code the already-running process has in memory. Restart
+after every serialsvc merge, on principle, the same way you'd expect to
+restart any other long-running service after deploying to it.
+
 Two non-obvious constraints are handled by the service rather than left to
 callers:
 

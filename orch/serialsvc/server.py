@@ -25,6 +25,18 @@ while every ioctl on it fails with ``OSError(6, 'Device not configured')``.
 and reopens fresh rather than trusting the cache; ``live_check()`` exposes
 the same screen, read-only, for ``doctor``/``status`` to report it instead of
 staying green.
+
+A third failure shape passes every one of those screens and is worse for it:
+a device that resets *itself* (e.g. the auto-reset ``orch serial flash``
+triggers via ``--after hard-reset`` the instant a write finishes) can leave
+the handle answering ``in_waiting`` without error while never delivering
+another byte. No exception, no errno 6, ``live_check()`` stays green -- the
+session is just silent. Nothing server-side can distinguish that from the
+device legitimately having nothing to say right now, so there is no probe
+for it here; ``DeviceOwner.force_reopen()`` exists for the one place that
+*can* tell -- a caller that expected bytes and got none (``cmd_monitor``'s
+own connect-time watchdog in ``client.py``, exposed over the control plane
+as ``POST /reopen``) -- to say "trust me, drop it anyway."
 """
 
 from __future__ import annotations
@@ -291,6 +303,31 @@ class DeviceOwner:
     def register_session(self, session: "Redirector | None") -> None:
         self._session = session
 
+    def force_reopen(self) -> None:
+        """Drop the cached handle unconditionally and open a fresh one.
+
+        ``_handle_is_live()`` (and the ``live_check()`` it backs) only catch
+        a handle that *errors* when touched. They have no way to see the
+        other failure shape: the device resets itself (e.g. the one ``orch
+        serial flash`` triggers via ``--after hard-reset`` the moment a
+        write finishes) and the cached handle keeps answering ``in_waiting``
+        without error, it simply never delivers another byte. No exception,
+        no stale-handle signature, ``doctor``/``status`` stay green -- the
+        session just goes silent. There is no probe for that short of a
+        caller noticing it got no data, so this is reached by that caller
+        (``monitor``'s own connect-time watchdog, see ``cmd_monitor``) and
+        not by anything the owner detects on its own.
+        """
+        with self._lock:
+            session, self._session = self._session, None
+            if session is not None:
+                session.stop()
+            self._close()
+            try:
+                self._open()
+            except FileNotFoundError:
+                pass
+
     def live_check(self) -> tuple[bool, str]:
         """Does the tracked device actually answer right now?
 
@@ -497,6 +534,10 @@ class Redirector:
             self.serial, self, logger=logging.getLogger("rfc2217")
         )
         self.alive = False
+        try:
+            self._peer = "%s:%s" % sock.getpeername()
+        except OSError:
+            self._peer = "<unknown>"
 
     def run(self) -> None:
         self.alive = True
@@ -516,7 +557,8 @@ class Redirector:
             time.sleep(1)
             try:
                 self.rfc2217.check_modem_lines()
-            except Exception:
+            except Exception as e:
+                log.warning("modem poll for %s stopped: %s", self._peer, e)
                 break
 
     def _reader(self) -> None:
@@ -535,9 +577,20 @@ class Redirector:
                 # is the same transformation at C speed, and 0xFF is dense in
                 # flash images.
                 self._send(data.replace(b"\xff", b"\xff\xff"))
-            except Exception:
+            except Exception as e:
+                # This used to be silent: the thread just vanished, leaving
+                # ``_writer`` parked in ``socket.recv()`` forever (a monitor
+                # client is read-only -- it never sends anything back for
+                # that recv() to return), so the TCP connection never closed
+                # and the client saw an apparently healthy, merely quiet
+                # session. Log *why*, and tear the whole session down via
+                # ``stop()`` so the client gets a real, promptly-detectable
+                # disconnect instead of dead air it has no way to tell apart
+                # from the device just being quiet.
+                log.warning("reader for %s stopped: %s", self._peer, e)
                 break
         self.alive = False
+        self.stop()
 
     def _send(self, data: bytes) -> None:
         with self._write_lock:
@@ -555,9 +608,11 @@ class Redirector:
                 payload = b"".join(self.rfc2217.filter(chunk))
                 if payload:
                     self.serial.write(payload)
-            except Exception:
+            except Exception as e:
+                log.warning("writer for %s stopped: %s", self._peer, e)
                 break
         self.alive = False
+        self.stop()
 
 
 def serve_data(owner: DeviceOwner, host: str, port: int) -> None:
@@ -774,6 +829,16 @@ def make_control_handler(owner: DeviceOwner):
                     owner.set_baud(want)
                     return self._reply(200, {"ok": True, "baud": owner.baud})
 
+                if route == "/reopen":
+                    # Unlike everything else here, this is not conditioned
+                    # on any liveness check -- it exists precisely because
+                    # the liveness check can pass while the handle silently
+                    # stopped delivering data (see ``force_reopen``'s
+                    # docstring). No reset, no budget: it drops and reopens
+                    # the host-side fd, it does not touch the device.
+                    owner.force_reopen()
+                    return self._reply(200, {"ok": True, "state": "reopened"})
+
                 if route == "/download-mode":
                     wait = self._budget(body)
                     if wait:
@@ -811,8 +876,9 @@ def make_control_handler(owner: DeviceOwner):
 
             self._reply(404, {
                 "error": "unknown route",
-                "routes": ["/status", "/devices", "/data-url", "/download-mode",
-                           "/hard-reset", "/flash", "/backup", "/chip"],
+                "routes": ["/status", "/devices", "/data-url", "/baud",
+                           "/reopen", "/download-mode", "/hard-reset",
+                           "/flash", "/backup", "/chip"],
             })
 
         do_GET = _dispatch

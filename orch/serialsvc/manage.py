@@ -260,7 +260,18 @@ def logs(argv: list[str]) -> int:
 
 
 def doctor(argv: list[str]) -> int:
-    """Check every link in the chain and say which one is broken."""
+    """Check every link in the chain and say which one is broken.
+
+    Deliberately does not probe "is the device actually sending data right
+    now" -- that's indistinguishable from the device legitimately having
+    nothing to say, so no read-only check here can tell a wedged bridge
+    from a quiet one without racing a real client's session. That specific
+    failure (handle passes every check here, relays nothing) is instead
+    self-detected and self-healed by ``monitor`` itself at connect time
+    (see ``client.cmd_monitor`` / ``POST /reopen``), the same way a
+    ``--force`` reset is a human decision this command also won't make
+    for you.
+    """
     problems = 0
 
     def check(label: str, ok: bool, detail: str = "") -> None:

@@ -290,50 +290,126 @@ class _TelnetFilter:
 
 
 def cmd_monitor(argv: list[str]) -> int:
-    """Stream the device's serial output over the RFC 2217 data plane."""
+    """Stream the device's serial output over the RFC 2217 data plane.
+
+    Guards against a failure shape worse than any exception: a device that
+    resets itself right as the connection is made (the auto-reset at the end
+    of ``orch serial flash`` is the common trigger) can leave the server's
+    handle looking perfectly healthy -- ``doctor`` green, no error anywhere
+    -- while it never relays another byte. That is invisible to everything
+    except a caller who expected data and got none, and this process exits
+    0 either way, so a caller like a provisioning script has no honest
+    signal short of "I waited N minutes and saw nothing" -- which is exactly
+    the heuristic that, in production, mistook a silently-wedged bridge for
+    a dead device and deleted its just-created record.
+
+    So this watches for "connected but zero bytes in the first few seconds"
+    itself: on a stall (default 5s, ``--stall-timeout``) it calls
+    ``POST /reopen`` -- unconditional, unlike the staleness screen ``/baud``
+    goes through, because looking live is exactly the problem -- and
+    reconnects, up to 3 times. ``--stall-timeout 0`` disables this entirely
+    for callers that expect a legitimately quiet device. If bytes never
+    arrive despite the retries (or the server hangs up having relayed
+    nothing at all), this returns 1 with a message that says so plainly,
+    instead of a clean exit a caller would read as "ran out of time," not
+    "failed."
+    """
     import socket
 
     baud = int(_opt(argv, "--baud", "115200"))
     seconds = _opt(argv, "--seconds")
+    stall_s = float(_opt(argv, "--stall-timeout", "5"))
+    max_reopens = 3
 
-    status, body = _call("/baud", {"baud": baud}, timeout=15)
-    rc = _print(status, body)
-    if rc:
-        return rc
+    def _connect(announce: bool) -> "socket.socket | None":
+        status, body = _call("/baud", {"baud": baud}, timeout=15)
+        rc = _print(status, body)
+        if rc:
+            return None
+        # data_url() carries a pyserial query (?ign_set_control) that is
+        # meaningless to a raw socket; keep only host:port.
+        url = data_url()
+        host = url.split("//", 1)[1].split("/")[0].split("?")[0]
+        hostname, _, port = host.partition(":")
+        if announce:
+            print(f"  {hostname}:{port} @ {baud}  (ctrl-c to stop)")
+        try:
+            new_sock = socket.create_connection((hostname, int(port)), timeout=10)
+        except OSError as e:
+            print(f"  cannot open data plane: {e}", file=sys.stderr)
+            print("  is a flash in progress? check: orch serial status",
+                  file=sys.stderr)
+            return None
+        new_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        new_sock.settimeout(1.0)
+        return new_sock
 
-    # data_url() carries a pyserial query (?ign_set_control) that is
-    # meaningless to a raw socket; keep only host:port.
-    url = data_url()
-    host = url.split("//", 1)[1].split("/")[0].split("?")[0]
-    hostname, _, port = host.partition(":")
-    print(f"  {hostname}:{port} @ {baud}  (ctrl-c to stop)")
-
-    try:
-        sock = socket.create_connection((hostname, int(port)), timeout=10)
-    except OSError as e:
-        print(f"  cannot open data plane: {e}", file=sys.stderr)
-        print("  is a flash in progress? check: orch serial status",
-              file=sys.stderr)
+    sock = _connect(announce=True)
+    if sock is None:
         return 1
 
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sock.settimeout(1.0)
     telnet = _TelnetFilter()
     deadline = time.time() + float(seconds) if seconds else None
+    connected_at = time.time()
+    got_any_bytes = False
+    reopens = 0
+    exhausted = False
+    hung_up_dry = False
     try:
         while deadline is None or time.time() < deadline:
             try:
                 chunk = sock.recv(4096)
             except socket.timeout:
+                chunk = None
+            if chunk is None:
+                stalled = (stall_s > 0 and not got_any_bytes
+                           and time.time() - connected_at > stall_s)
+                if stalled and reopens < max_reopens:
+                    reopens += 1
+                    print(f"  no bytes in {stall_s:.0f}s after connect -- "
+                          f"forcing the server to drop and reopen the "
+                          f"handle (attempt {reopens}/{max_reopens})",
+                          file=sys.stderr)
+                    _print(*_call("/reopen", {}, timeout=15))
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    sock = _connect(announce=False)
+                    if sock is None:
+                        return 1
+                    connected_at = time.time()
+                elif stalled and reopens >= max_reopens:
+                    exhausted = True
+                    break
                 continue
             if not chunk:
+                # The server hanging up on us before a single byte arrived
+                # is itself part of the silent signature (see
+                # ``Redirector._reader``'s now-logged exception path) --
+                # without ``got_any_bytes`` this would otherwise read as a
+                # clean, unremarkable end of stream rather than the bridge
+                # having gone dark. A deliberately short/quiet monitor
+                # (``--seconds`` shorter than the stall window, or an idle
+                # device) never takes this path -- it exits via the
+                # deadline below instead, which is not a failure.
+                hung_up_dry = not got_any_bytes
                 break
+            got_any_bytes = True
             text = telnet.feed(chunk)
             if text:
                 sys.stdout.write(text.decode("utf-8", "replace"))
                 sys.stdout.flush()
+        if exhausted or hung_up_dry:
+            print(f"  no bytes relayed after {reopens} reopen attempt(s) "
+                  f"-- the bridge is not relaying, not just quiet; treat "
+                  f"this as a failure, not a timeout", file=sys.stderr)
+            return 1
     except KeyboardInterrupt:
         print()
     finally:
-        sock.close()
+        try:
+            sock.close()
+        except Exception:
+            pass
     return 0

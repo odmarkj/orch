@@ -24,7 +24,9 @@ orch serial — host-owned USB serial device, driven from anywhere
     orch serial doctor                Check every link in the chain
     orch serial devices               List attached serial devices
     orch serial chip                  Identify chip + flash (costs 1 reset)
-    orch serial monitor [--baud N] [--seconds N]
+    orch serial monitor [--baud N] [--seconds N] [--stall-timeout N]
+      self-heals a connection that relays zero bytes (forces a server-side
+      reopen) after N idle seconds since connect, default 5; 0 disables it
     orch serial flash <img> [--addr 0x10000] [--baud N] [--erase] [--force]
     orch serial flash 0x1000:boot.bin 0x10000:app.bin
     orch serial backup <dest.bin> [--addr 0x0] [--size 0x400000]

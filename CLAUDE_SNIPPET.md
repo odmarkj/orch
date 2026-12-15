@@ -90,6 +90,25 @@ Rules that matter:
 - Flashing several images in one call costs one reset, not one per image.
 - If it is unreachable, say so and stop — the fix is `orch serial install` on
   the macOS **host**, which is not something you can do from here.
+- **Check `monitor`'s exit code, not just elapsed time.** A device flash's
+  own auto-reset can leave the bridge relaying zero bytes while every
+  liveness check still reports healthy — no exception, `doctor` green,
+  `monitor`'s subprocess still exits normally. `monitor` now self-heals that
+  (forces a server-side reopen after a few idle seconds post-connect) and,
+  if that still produces nothing, exits **1** with a message on stderr
+  saying so. Treat that nonzero exit as "the bridge failed," not as
+  "the device never booted" — a boot-sentinel watcher that only ever reads
+  elapsed wall-clock time against its own timeout cannot tell those apart,
+  and mistaking the former for the latter is exactly what deleted a
+  real, booting device's record in production once already.
+- **A merge to serialsvc is not live until the host restarts it.** The
+  launchd agent is a long-running process; pulling new source on disk does
+  not make it re-import anything. After a serialsvc fix lands on `main`,
+  someone needs to run, on the host: `orch serial restart` (source-only
+  changes) or `orch serial install --upgrade` (a pyserial/esptool version
+  bump). `doctor` cannot tell you this is needed — it checks the files
+  import cleanly and the agent is loaded, not which code the already-running
+  process has in memory.
 
 ## Reference projects
 
