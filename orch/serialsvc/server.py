@@ -66,6 +66,7 @@ import serial.tools.list_ports
 # loader. That bug is invisible except as "No serial data received".
 from esp_pylib.serial_reset import hard_reset as esp_hard_reset
 from esp_pylib.serial_reset import unix_tight_bootloader_reset
+from esp_pylib.serial_reset import usb_jtag_bootloader_reset
 
 from . import (
     DEFAULT_BAUD,
@@ -73,7 +74,9 @@ from . import (
     LOG_FILE,
     NATIVE_USB_VENDORS,
     STATE_DIR,
+    USB_JTAG_VIDPID,
     bind,
+    reenumerate_wait,
     reset_cooldown,
     service_python,
     shared_roots,
@@ -98,6 +101,10 @@ FLASH_TIMEOUT = 1800.0
 # open() against the (new) path works.
 _STALE_DEVICE_ERRNO = 6
 
+# How long to watch for a USB-Serial-JTAG node to disappear after a reset
+# before assuming this reset kept USB up (see ``_wait_reenumerated``).
+_REENUM_GONE_WATCH = 1.5
+
 
 def _is_stale_device_error(exc: BaseException) -> bool:
     """True for the specific errno-6 'device swapped under us' signature."""
@@ -110,6 +117,17 @@ def _text_has_stale_device_error(*texts: str) -> bool:
     """Same check against subprocess output (esptool has no exception to
     inspect -- the daemon only sees its stdout/stderr)."""
     return any("Device not configured" in t for t in texts if t)
+
+
+# What esptool prints when the port itself went away under it, as opposed
+# to the chip not answering: the node vanished before esptool's open, or
+# died mid-connect when the chip reset and re-enumerated.
+_PORT_GONE_MARKERS = ("Device not configured", "could not open port",
+                      "No such file or directory")
+
+
+def _text_has_port_gone(*texts: str) -> bool:
+    return any(m in t for t in texts if t for m in _PORT_GONE_MARKERS)
 
 
 # ── device discovery ───────────────────────────────────────────────────────
@@ -148,26 +166,42 @@ def list_devices() -> list[dict]:
     return found
 
 
-def resolve_device(preferred: str | None = None) -> str | None:
-    """Pick the tty to own.
+def resolve_device_info(preferred: str | None = None) -> dict | None:
+    """Pick the tty to own, with what is known about it.
 
     Identity beats path: ORCH_SERIAL_DEVICE may name a literal node, but the
     default is the first recognised USB-serial bridge, because the macOS node
     name embeds the USB location ID and changes when the cable moves ports.
     """
+    devices = list_devices()
     explicit = preferred or os.environ.get("ORCH_SERIAL_DEVICE", "").strip()
     if explicit:
-        return explicit if os.path.exists(explicit) else None
+        if not os.path.exists(explicit):
+            return None
+        return next((d for d in devices if d["device"] == explicit),
+                    {"device": explicit, "vid": None, "pid": None})
 
     want = os.environ.get("ORCH_SERIAL_VIDPID", "").strip().lower()
-    for dev in list_devices():
+    for dev in devices:
         if want:
             if f"{dev['vid']}:{dev['pid']}" == want:
-                return dev["device"]
+                return dev
             continue
         if dev["recognised"]:
-            return dev["device"]
+            return dev
     return None
+
+
+def resolve_device(preferred: str | None = None) -> str | None:
+    info = resolve_device_info(preferred)
+    return info["device"] if info else None
+
+
+def is_usb_jtag_info(info: dict | None) -> bool:
+    """Is this the chip's own USB-Serial-JTAG peripheral (303a:1001)?"""
+    if not info or info.get("vid") is None or info.get("pid") is None:
+        return False
+    return (int(info["vid"], 16), int(info["pid"], 16)) == USB_JTAG_VIDPID
 
 
 def is_native_usb(path: str | None) -> bool:
@@ -220,6 +254,12 @@ class DeviceOwner:
         self._serial: serial.Serial | None = None
         self._session: "Redirector | None" = None
         self._blocked = False
+        # Whether the device most recently resolved was a USB-Serial-JTAG
+        # chip. Remembered across a resolve that finds nothing, because that
+        # is exactly the moment it matters: such a device vanishes for about
+        # a second on every chip reset, and "absent" then means "wait", not
+        # "gone".
+        self.usb_jtag = False
         self.resets = 0
         self.last_reset: float | None = None
         self.last_flash: dict | None = None
@@ -227,7 +267,94 @@ class DeviceOwner:
     # -- open/close ---------------------------------------------------------
 
     def device_path(self) -> str | None:
-        return resolve_device()
+        info = resolve_device_info()
+        if info is not None:
+            self.usb_jtag = is_usb_jtag_info(info)
+        return info["device"] if info else None
+
+    def _wait_for_device(self, timeout: float) -> str | None:
+        """Poll for the device to be present again, e.g. after a USB-Serial-
+        JTAG chip reset re-enumerated it. Returns its (possibly new) path."""
+        deadline = time.monotonic() + timeout
+        while True:
+            path = self.device_path()
+            if path is not None or time.monotonic() >= deadline:
+                return path
+            time.sleep(0.2)
+
+    def _wait_reenumerated(self, path: str | None) -> str | None:
+        """After resetting a USB-Serial-JTAG device: let the old node go,
+        then wait for the new one.
+
+        A chip reset can take the device off the bus, and opening the node
+        in the instant before it disappears hands back an fd that dies a
+        moment later (errno 6). So watch briefly for the disappearance
+        first; if it never goes (a reset that kept USB up), nothing is lost
+        but the short watch.
+        """
+        gone_by = time.monotonic() + _REENUM_GONE_WATCH
+        while time.monotonic() < gone_by:
+            if path is None or self.device_path() != path:
+                break
+            time.sleep(0.1)
+        found = self._wait_for_device(reenumerate_wait())
+        if found is None:
+            log.warning("USB-Serial-JTAG device did not re-enumerate within "
+                        "%.0fs of a reset", reenumerate_wait())
+        else:
+            log.info("USB-Serial-JTAG device back at %s", found)
+        return found
+
+    def _new_serial(self, path: str, baud: int, usb_jtag: bool,
+                    native: bool = False) -> serial.Serial:
+        """An unopened handle with line states preset for this device.
+
+        Deasserted on open for a UART bridge so merely starting the daemon,
+        or reconnecting after a flash, does not pulse EN and restart the
+        application.
+
+        A native-USB board is the opposite case: DTR reaches no reset pin,
+        and TinyUSB firmware (CircuitPython, Arduino-Pico, Pico SDK stdio)
+        treats it as "a terminal is listening" and discards console output
+        until it is asserted -- a monitor would connect and see nothing.
+
+        USB-Serial-JTAG is a third case: the peripheral resets the chip
+        whenever RTS is asserted with DTR not. The OS asserts both lines on
+        open and pyserial then applies DTR before RTS, so the bridge preset
+        (both low) walks (1,1) -> (0,1) -> (0,0) and resets the chip on
+        every monitor connect (rst:0x15 USB_UART_CHIP_RESET). Keeping DTR
+        asserted walks (1,1) -> (1,0) instead, and from (0,0) it is
+        (1,0) -> (1,0): never the reset state either way.
+        """
+        ser = serial.serial_for_url(path, do_not_open=True)
+        ser.baudrate = baud
+        ser.timeout = 0.5
+        ser.dtr = True if usb_jtag else native
+        ser.rts = False
+        return ser
+
+    def _open_raw(self, path: str, baud: int, usb_jtag: bool,
+                  native: bool = False) -> serial.Serial:
+        """Open ``path``; for USB-Serial-JTAG, ride out a re-enumeration.
+
+        A node that is mid-re-enumeration either is missing ("could not
+        open port") or opens into ENXIO ("Device not configured"). Both
+        clear on their own within a second or two, so retry until
+        ``reenumerate_wait()`` rather than failing on the first.
+        """
+        deadline = time.monotonic() + (reenumerate_wait() if usb_jtag else 0)
+        while True:
+            ser = self._new_serial(path, baud, usb_jtag, native)
+            try:
+                ser.open()
+                return ser
+            except (OSError, serial.SerialException) as e:
+                if not usb_jtag or time.monotonic() >= deadline:
+                    raise
+                log.info("%s not ready (%s); waiting for re-enumeration",
+                         path, e)
+            time.sleep(0.25)
+            path = self.device_path() or path
 
     def _handle_is_live(self) -> bool:
         """Does the cached handle's fd still belong to a live device?
@@ -246,6 +373,8 @@ class DeviceOwner:
 
     def _open(self) -> serial.Serial:
         path = self.device_path()
+        if path is None and self.usb_jtag:
+            path = self._wait_for_device(reenumerate_wait())
         if path is None:
             self._close()
             raise FileNotFoundError("no recognised serial device attached")
@@ -258,18 +387,9 @@ class DeviceOwner:
             # is no good and the only fix is to open a fresh one.
             log.warning("stale handle on %s; closing and reopening", path)
             self._close()
-        ser = serial.serial_for_url(path, do_not_open=True)
-        ser.baudrate = self.baud
-        ser.timeout = 0.5
-        # Deasserted on open so merely starting the daemon, or reconnecting
-        # after a flash, does not pulse EN and restart the application.
-        # A native-USB board is the opposite case: DTR reaches no reset pin,
-        # and TinyUSB firmware (CircuitPython, Arduino-Pico, Pico SDK stdio)
-        # treats it as "a terminal is listening" and discards console output
-        # until it is asserted -- a monitor would connect and see nothing.
-        ser.dtr = is_native_usb(path)
-        ser.rts = False
-        ser.open()
+        usb_jtag = self.usb_jtag
+        ser = self._open_raw(path, self.baud, usb_jtag,
+                             native=not usb_jtag and is_native_usb(path))
         self._serial = ser
         log.info("opened %s @ %d", path, ser.baudrate)
         return ser
@@ -359,7 +479,15 @@ class DeviceOwner:
         with self._lock:
             path = self.device_path()
             if path is None and require_device:
-                raise FileNotFoundError("no recognised serial device attached")
+                # A USB-Serial-JTAG board drops off the bus for about a
+                # second on every chip reset -- every few seconds, if its
+                # flash is blank and the ROM watchdog keeps firing. A flash
+                # takes far longer than this wait, so always give the device
+                # the chance to come back before calling it absent.
+                path = self._wait_for_device(reenumerate_wait())
+                if path is None:
+                    raise FileNotFoundError(
+                        "no recognised serial device attached")
             self._blocked = True
             session, self._session = self._session, None
             if session is not None:
@@ -492,6 +620,13 @@ class DeviceOwner:
                     "builds don't). Hold BOOT while plugging in instead.")
             log.info("UF2 bootloader entered (%s)", volume["name"])
             return f"uf2 bootloader ({volume['name']})"
+        if self.usb_jtag:
+            # The UART-bridge pulse train is just a chip reset on this
+            # peripheral, and the chip boots the application. Espressif's
+            # USB-JTAG sequence is the one that lands in the ROM loader.
+            self._usb_jtag_reset(usb_jtag_bootloader_reset)
+            log.info("download mode entered via USB-Serial-JTAG")
+            return "download"
         self._run_with_reopen_retry(unix_tight_bootloader_reset)
         log.info("download mode entered (ROM loader waiting)")
         return "download"
@@ -503,8 +638,30 @@ class DeviceOwner:
             raise ValueError(
                 "native-USB boards have no reset line on the serial port; "
                 "press RESET, or flash a UF2 (the board reboots after)")
-        self._run_with_reopen_retry(esp_hard_reset)
+        if self.usb_jtag:
+            self._usb_jtag_reset(_usb_jtag_hard_reset)
+        else:
+            self._run_with_reopen_retry(esp_hard_reset)
         log.info("hard reset issued (application firmware running)")
+
+    def _usb_jtag_reset(self, sequence) -> str | None:
+        """Run a reset ``sequence(ser)`` on a USB-Serial-JTAG device, then
+        wait for it to re-enumerate.
+
+        Exclusive rather than on the shared handle: the reset can take the
+        node away, so a live monitor session on it is finished either way,
+        and the next open has to wait for the new node.
+        """
+        with self.exclusive() as path:
+            ser = self._open_raw(path, self.baud, usb_jtag=True)
+            try:
+                sequence(ser)
+            finally:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            return self._wait_reenumerated(path)
 
     def flash_uf2(self, image: Path, info: dict, volume_name: str | None,
                   force: bool) -> tuple[int, dict]:
@@ -578,12 +735,23 @@ class DeviceOwner:
                     after: str = "hard-reset") -> dict:
         """Run one esptool command against the device.
 
-        ``--before no-reset`` always: bootloader entry is performed here, by
-        the atomic path, because esptool's own strategy would retry a
-        sequential reset on every connect attempt.
+        For a UART bridge, ``--before no-reset``: bootloader entry is
+        performed here, by the atomic path, because esptool's own strategy
+        would retry a sequential reset on every connect attempt.
+
+        For USB-Serial-JTAG (303a:1001) the opposite: ``--before
+        default-reset``. That pulse train is a plain chip reset there, which
+        re-enumerates USB and leaves esptool opening a dead node (errno 6).
+        esptool picks USBJTAGSerialReset for this PID and reopens the port
+        if it drops mid-reset, so it is the one that should do the reset. If
+        the port still disappears under it (a blank-flash board's ROM
+        watchdog can fire between our check and esptool's open), it is run
+        once more after the device re-enumerates.
         """
         with self.exclusive() as path:
-            if bootloader:
+            usb_jtag = self.usb_jtag
+            before = "default-reset" if (bootloader and usb_jtag) else "no-reset"
+            if bootloader and not usb_jtag:
                 ser = serial.serial_for_url(path, do_not_open=True)
                 ser.baudrate = baud
                 ser.timeout = 0.5
@@ -611,19 +779,22 @@ class DeviceOwner:
                     except Exception:
                         pass
 
-            cmd = [
-                str(service_python()), "-m", "esptool",
-                "--port", path,
-                "--baud", str(baud),
-                "--before", "no-reset",
-                "--after", after,
-                *args,
-            ]
-            log.info("esptool: %s", " ".join(cmd[3:]))
             started = time.time()
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=FLASH_TIMEOUT,
-            )
+            proc = _esptool(path, baud, before, after, args)
+            retried = False
+            if (usb_jtag and proc.returncode != 0
+                    and _text_has_port_gone(proc.stdout, proc.stderr)):
+                log.warning("esptool lost the USB-Serial-JTAG port; waiting "
+                            "for it to re-enumerate and running once more")
+                again = self._wait_for_device(reenumerate_wait())
+                if again is not None:
+                    path, retried = again, True
+                    proc = _esptool(path, baud, before, after, args)
+            if usb_jtag and after != "no-reset":
+                # esptool's hard reset re-enumerates the device; hand it back
+                # only once it is there again, so the caller's next step (a
+                # monitor) opens the new node, not the dying one.
+                self._wait_reenumerated(path)
             elapsed = time.time() - started
 
         result = {
@@ -635,8 +806,20 @@ class DeviceOwner:
             # in the service log.
             "stdout": proc.stdout[-4000:],
             "stderr": proc.stderr[-2000:],
+            "before": before,
         }
-        if proc.returncode != 0:
+        if retried:
+            result["retried_after_reenumeration"] = True
+        if proc.returncode != 0 and usb_jtag:
+            log.error("esptool failed (%s): %s", proc.returncode, proc.stderr[-500:])
+            if _text_has_port_gone(proc.stdout, proc.stderr):
+                result["hint"] = (
+                    "the USB-Serial-JTAG port kept disappearing under esptool "
+                    "(the chip resets and re-enumerates USB). A board with "
+                    "blank flash resets itself every few seconds; hold BOOT "
+                    "while pressing RESET so it stays in the ROM loader, then "
+                    "flash again")
+        elif proc.returncode != 0:
             log.error("esptool failed (%s): %s", proc.returncode, proc.stderr[-500:])
             # esptool runs as its own subprocess against the raw path, so
             # unlike monitor/reset there is no cached handle of ours to be
@@ -651,6 +834,35 @@ class DeviceOwner:
                     "orch serial restart (on the macOS host)"
                 )
         return result
+
+
+def _usb_jtag_hard_reset(ser: serial.Serial) -> None:
+    """Restart the application over USB-Serial-JTAG.
+
+    The idle state on our handles keeps DTR asserted (see
+    ``DeviceOwner._new_serial``), and with DTR asserted an RTS pulse is not a
+    reset on this peripheral. Drop DTR first, then pulse RTS with esptool's
+    USB timings (``HardReset(uses_usb=True)``); releasing RTS with DTR low
+    boots the application, not the ROM loader.
+    """
+    ser.dtr = False
+    esp_hard_reset(ser, hold_delay=0.2, post_release_delay=0.2)
+
+
+def _esptool(path: str, baud: int, before: str, after: str,
+             args: list[str]) -> subprocess.CompletedProcess:
+    cmd = [
+        str(service_python()), "-m", "esptool",
+        "--port", path,
+        "--baud", str(baud),
+        "--before", before,
+        "--after", after,
+        *args,
+    ]
+    log.info("esptool: %s", " ".join(cmd[3:]))
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=FLASH_TIMEOUT,
+    )
 
 
 # ── data plane ─────────────────────────────────────────────────────────────
