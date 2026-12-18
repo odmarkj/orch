@@ -26,7 +26,10 @@ entering download mode requires changing both lines in a single
 making the invalid intermediate state ~50ms wide, which releases reset with
 IO0 still high and boots the application instead. Hence ``POST
 /download-mode``: the host performs the atomic pulse train, and the guest
-runs esptool with ``--before no-reset``.
+runs esptool with ``--before no-reset``. (Not for the chip's own
+USB-Serial-JTAG peripheral, 303a:1001: there that pulse train is a plain
+chip reset that re-enumerates USB, so a host-side flash lets esptool do its
+USB-JTAG reset itself; see ``USB_JTAG_VIDPID``.)
 
 *Resets are not free.* On a board driving a cellular modem, every reset
 restarts the modem's attach sequence; repeated failed attaches walk it into
@@ -103,6 +106,23 @@ KNOWN_ADAPTERS: dict[tuple[int, int], str] = {
     (0x0403, 0x6015): "FTDI FT231X",
     (0x303A, 0x1001): "Espressif USB-Serial-JTAG",
 }
+
+# The ESP32-C3/S3/C6/H2/P4 on-chip USB-Serial-JTAG peripheral. Listed above
+# as a known adapter, but it is not a bridge in front of the chip: it *is*
+# the chip. DTR/RTS are decoded by the peripheral itself (any line state
+# with RTS asserted and DTR not is a chip reset), and a chip reset can drop
+# the device off the bus for about a second while it re-enumerates. So it
+# gets esptool's own reset (``--before default-reset`` picks
+# USBJTAGSerialReset for this PID), line states on open that never pass
+# through the reset combination, and a wait for re-enumeration after every
+# reset. See ``DeviceOwner`` in server.py.
+USB_JTAG_VIDPID = (0x303A, 0x1001)
+
+# Seconds to wait for a USB-Serial-JTAG device to come back after a reset
+# (ours, esptool's, or the chip's own watchdog) before calling it gone.
+# Re-enumeration takes about a second on macOS; this leaves headroom for a
+# blank-flash board whose ROM watchdog resets it every few seconds.
+DEFAULT_REENUMERATE_WAIT = 10.0
 
 # Boards whose MCU *is* the USB device (RP2040, SAMD, ESP32-S2/S3 under
 # CircuitPython/Arduino), matched by vendor alone: the PID changes with the
@@ -192,6 +212,14 @@ def stale_read_grace() -> float:
         return float(raw) if raw else DEFAULT_STALE_READ_GRACE
     except ValueError:
         return DEFAULT_STALE_READ_GRACE
+
+
+def reenumerate_wait() -> float:
+    raw = os.environ.get("ORCH_SERIAL_REENUMERATE_WAIT", "").strip()
+    try:
+        return float(raw) if raw else DEFAULT_REENUMERATE_WAIT
+    except ValueError:
+        return DEFAULT_REENUMERATE_WAIT
 
 
 def control_host() -> str:
