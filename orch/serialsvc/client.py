@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import control_url, data_url
+from . import control_url, data_url, unit
 
 
 def _call(route: str, payload: dict | None = None, timeout: float = 1900.0) -> tuple[int, dict]:
@@ -36,7 +36,9 @@ def _call(route: str, payload: dict | None = None, timeout: float = 1900.0) -> t
     except (urllib.error.URLError, OSError) as e:
         return 0, {
             "error": f"cannot reach serialsvc at {control_url()}: {e}",
-            "hint": "on the macOS host run: orch serial install",
+            "hint": "on the macOS host run: orch serial install"
+                    + ("" if unit() == 1
+                       else f" --unit {unit()} --serial <serial-number>"),
         }
 
 
@@ -109,14 +111,26 @@ def cmd_devices(argv: list[str]) -> int:
     if not devices and not volumes:
         print("  no serial devices attached")
         return 1
+    me = body.get("unit", 1)
     for d in devices:
         tag = d.get("adapter") or d.get("description") or "unknown"
         mark = "*" if d.get("recognised") else " "
-        print(f"  {mark} {d['device']}  {d.get('vid')}:{d.get('pid')}  {tag}")
+        notes = []
+        if d.get("serial_number"):
+            notes.append(f"serial {d['serial_number']}")
+        if d.get("owned"):
+            notes.append(f"<- unit {me}")
+        elif d.get("pinned_by_unit"):
+            notes.append(f"(unit {d['pinned_by_unit']})")
+        extra = f"  {'  '.join(notes)}" if notes else ""
+        print(f"  {mark} {d['device']}  {d.get('vid')}:{d.get('pid')}  {tag}{extra}")
     for v in volumes:
         print(f"  ^ {v['volume']}  UF2 bootloader  "
               f"{v.get('board_id') or v.get('model') or ''}")
-    print("\n  * = recognised device (the first one is what serialsvc claims)")
+    print("\n  * = recognised device (the first one is what serialsvc claims,")
+    print("      unless the unit is pinned with ORCH_SERIAL_SERIAL)")
+    print(f"  <- unit {me} = the device unit {me} owns; "
+          f"(unit N) = pinned by another unit")
     if volumes:
         print("  ^ = board in its UF2 bootloader: orch serial flash <image.uf2>")
     return 0

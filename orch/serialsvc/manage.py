@@ -19,20 +19,25 @@ import urllib.request
 from pathlib import Path
 
 from . import (
-    LAUNCHD_LABEL,
-    LAUNCHD_PLIST,
-    LOG_FILE,
+    DEFAULT_UNIT,
     STATE_DIR,
+    STATUS_PROBE_UNITS,
     VENV_DIR,
     VENV_PACKAGES,
     bind,
     control_url,
     data_url,
+    launchd_label,
+    launchd_plist,
+    log_file,
     orch_pythonpath,
+    remove_claim,
     reset_cooldown,
     require_macos,
     service_python,
     shared_roots,
+    state_dir,
+    unit,
 )
 
 
@@ -123,13 +128,58 @@ def provision_venv(upgrade: bool = False) -> int:
     return 0
 
 
+def _installed_env(plist_path: Path) -> dict:
+    try:
+        with open(plist_path, "rb") as f:
+            return plistlib.load(f).get("EnvironmentVariables") or {}
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return {}
+
+
+def _resolve_serial_pin(argv: list[str], plist_path: Path) -> str:
+    """The serial number this install pins the unit to.
+
+    ``--serial X`` (or ``ORCH_SERIAL_SERIAL``) sets it; ``--serial ""`` or
+    ``--serial any`` clears it. Otherwise an existing pin is kept: a routine
+    ``install --upgrade`` must not quietly turn a pinned unit back into
+    "first recognised device", which with two boards attached could be the
+    other unit's board.
+    """
+    if "--serial" in argv:
+        i = argv.index("--serial")
+        value = argv[i + 1] if i + 1 < len(argv) else ""
+        return "" if value.strip().lower() in ("", "any", "none") else value.strip()
+    for arg in argv:
+        if arg.startswith("--serial="):
+            value = arg.split("=", 1)[1].strip()
+            return "" if value.lower() in ("", "any", "none") else value
+    env = os.environ.get("ORCH_SERIAL_SERIAL", "").strip()
+    if env:
+        return env
+    return str(_installed_env(plist_path).get("ORCH_SERIAL_SERIAL", "")).strip()
+
+
 def install(argv: list[str]) -> int:
     require_macos("install")
+    me = unit()
+    plist_path = launchd_plist()
+    pin = _resolve_serial_pin(argv, plist_path)
+    if me != DEFAULT_UNIT and not pin:
+        # Unpinned, unit N would take the first recognised device -- with
+        # identical boards that may be the very one unit 1 holds, and two
+        # processes on one tty fight over it.
+        print(
+            f"unit {me} needs a board pinned by USB serial number:\n"
+            f"  orch serial devices          # read the serial numbers\n"
+            f"  orch serial install --unit {me} --serial <serial-number>",
+            file=sys.stderr,
+        )
+        return 2
     if provision_venv(upgrade="--upgrade" in argv) != 0:
         return 1
 
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    LAUNCHD_PLIST.parent.mkdir(parents=True, exist_ok=True)
+    state_dir().mkdir(parents=True, exist_ok=True)
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
     host, data_port, control_port = bind()
 
     env = {
@@ -144,36 +194,44 @@ def install(argv: list[str]) -> int:
         "ORCH_SERIAL_DEVICE", "ORCH_SERIAL_VIDPID", "ORCH_SERIAL_BAUD",
         "ORCH_SERIAL_HOST", "ORCH_SERIAL_DATA_PORT",
         "ORCH_SERIAL_CONTROL_PORT", "ORCH_SERIAL_RESET_COOLDOWN",
-        "ORCH_SERIAL_STALE_READ_GRACE",
+        "ORCH_SERIAL_STALE_READ_GRACE", "ORCH_SERIAL_REENUMERATE_WAIT",
+        "ORCH_SERIAL_STATE_DIR",
         "ORCH_SERIAL_IMAGE_ROOTS", "ORCH_SITES_ROOT",
     ):
         value = os.environ.get(var, "").strip()
         if value:
             env[var] = value
+    if me != DEFAULT_UNIT:
+        env["ORCH_SERIAL_UNIT"] = str(me)
+    if pin:
+        env["ORCH_SERIAL_SERIAL"] = pin
 
+    log_path = log_file()
     plist = {
-        "Label": LAUNCHD_LABEL,
+        "Label": launchd_label(),
         "ProgramArguments": [str(service_python()), "-m", "orch.serialsvc", "run"],
         "RunAtLoad": True,
         "KeepAlive": True,
-        "StandardOutPath": str(LOG_FILE),
-        "StandardErrorPath": str(LOG_FILE),
+        "StandardOutPath": str(log_path),
+        "StandardErrorPath": str(log_path),
         "ProcessType": "Background",
         "EnvironmentVariables": env,
     }
-    with open(LAUNCHD_PLIST, "wb") as f:
+    with open(plist_path, "wb") as f:
         plistlib.dump(plist, f)
 
-    subprocess.run(["launchctl", "unload", str(LAUNCHD_PLIST)],
+    subprocess.run(["launchctl", "unload", str(plist_path)],
                    capture_output=True)
-    result = subprocess.run(["launchctl", "load", str(LAUNCHD_PLIST)],
+    result = subprocess.run(["launchctl", "load", str(plist_path)],
                             capture_output=True, text=True)
     if result.returncode != 0:
         print(f"launchctl load failed: {result.stderr}", file=sys.stderr)
         return 1
 
-    _echo(f"installed: {LAUNCHD_PLIST}")
-    _echo(f"log:       {LOG_FILE}")
+    _echo(f"unit:      {me}"
+          f"{f'  (pinned to serial {pin})' if pin else ''}")
+    _echo(f"installed: {plist_path}")
+    _echo(f"log:       {log_path}")
     _echo(f"control:   http://{host}:{control_port}")
     _echo(f"data:      rfc2217://{host}:{data_port}")
     _echo(f"from VM:   {control_url()}")
@@ -182,43 +240,78 @@ def install(argv: list[str]) -> int:
 
 def uninstall(argv: list[str]) -> int:
     require_macos("uninstall")
-    if not LAUNCHD_PLIST.exists():
+    plist_path = launchd_plist()
+    remove_claim(unit())
+    if not plist_path.exists():
         _echo("no plist installed")
         return 0
-    subprocess.run(["launchctl", "unload", str(LAUNCHD_PLIST)],
+    subprocess.run(["launchctl", "unload", str(plist_path)],
                    capture_output=True)
-    LAUNCHD_PLIST.unlink()
-    _echo(f"removed: {LAUNCHD_PLIST}")
+    plist_path.unlink()
+    _echo(f"removed: {plist_path}")
     return 0
 
 
-def _probe(timeout: float = 2.0) -> dict | None:
+def _probe(timeout: float = 2.0, n: int | None = None) -> dict | None:
     try:
         with urllib.request.urlopen(
-            f"{control_url()}/status", timeout=timeout
+            f"{control_url(n)}/status", timeout=timeout
         ) as resp:
             return json.loads(resp.read())
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         return None
 
 
+def _owns(probe: dict) -> str:
+    """One phrase for which board a unit owns."""
+    pin = probe.get("serial_pin")
+    actual = probe.get("serial_number")
+    if pin:
+        return f"serial {pin} (pinned)" + ("" if probe.get("device")
+                                           else ", not attached")
+    if actual:
+        return f"serial {actual} (unpinned: first recognised device)"
+    return "unpinned: first recognised device"
+
+
+def _other_units() -> None:
+    """One line per other unit that answers, so status says which board
+    each instance owns."""
+    me = unit()
+    for n in range(1, STATUS_PROBE_UNITS + 1):
+        if n == me:
+            continue
+        probe = _probe(timeout=1.0, n=n)
+        if probe is None:
+            continue
+        _echo(f"unit {n}:    {control_url(n)}  {_owns(probe)}  "
+              f"device {probe.get('device') or '(none attached)'}  "
+              f"[orch serial --unit {n} ...]")
+
+
 def status(argv: list[str]) -> int:
     probe = _probe()
     if probe is None:
-        _echo(f"serialsvc: unreachable at {control_url()}")
-        if LAUNCHD_PLIST.exists():
-            result = subprocess.run(["launchctl", "list", LAUNCHD_LABEL],
+        _echo(f"serialsvc: unreachable at {control_url()}"
+              f"{'' if unit() == DEFAULT_UNIT else f' (unit {unit()})'}")
+        plist_path = launchd_plist()
+        if plist_path.exists():
+            result = subprocess.run(["launchctl", "list", launchd_label()],
                                     capture_output=True, text=True)
             if result.returncode != 0:
-                _echo(f"plist installed but not loaded ({LAUNCHD_PLIST})")
+                _echo(f"plist installed but not loaded ({plist_path})")
             else:
                 _echo(result.stdout.rstrip())
-            _echo(f"log: {LOG_FILE}")
+            _echo(f"log: {log_file()}")
         else:
-            _echo("not installed — run: orch serial install")
+            flag = "" if unit() == DEFAULT_UNIT else f" --unit {unit()} --serial <sn>"
+            _echo(f"not installed — run: orch serial install{flag}")
+        _other_units()
         return 1
 
     _echo(f"serialsvc: up at {control_url()}")
+    _echo(f"unit:      {probe.get('unit', unit())}")
+    _echo(f"owns:      {_owns(probe)}")
     _echo(f"device:    {probe.get('device') or '(none attached)'}")
     if probe.get("uf2_volumes"):
         _echo(f"uf2 drive: {probe['uf2_volumes']}  (board in its bootloader)")
@@ -234,6 +327,7 @@ def status(argv: list[str]) -> int:
               f"{'ok' if last.get('ok') else 'FAILED'} "
               f"({last.get('elapsed_s')}s)")
     _echo(f"monitor:   {data_url()}")
+    _other_units()
     return 0
 
 
@@ -248,14 +342,15 @@ def restart(argv: list[str]) -> int:
     a separate thing entirely.
     """
     require_macos("restart")
-    if not LAUNCHD_PLIST.exists():
+    plist_path = launchd_plist()
+    if not plist_path.exists():
         return install(argv)
     result = subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"],
+        ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{launchd_label()}"],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
-        subprocess.run(["launchctl", "load", str(LAUNCHD_PLIST)],
+        subprocess.run(["launchctl", "load", str(plist_path)],
                        capture_output=True)
     _echo("serialsvc: restarted")
     return 0
@@ -263,10 +358,11 @@ def restart(argv: list[str]) -> int:
 
 def stop(argv: list[str]) -> int:
     require_macos("stop")
-    if not LAUNCHD_PLIST.exists():
+    plist_path = launchd_plist()
+    if not plist_path.exists():
         _echo("no plist installed")
         return 0
-    subprocess.run(["launchctl", "unload", str(LAUNCHD_PLIST)],
+    subprocess.run(["launchctl", "unload", str(plist_path)],
                    capture_output=True)
     _echo("serialsvc: stopped")
     return 0
@@ -274,11 +370,12 @@ def stop(argv: list[str]) -> int:
 
 def logs(argv: list[str]) -> int:
     require_macos("logs")
-    if not LOG_FILE.exists():
-        _echo(f"no log at {LOG_FILE}")
+    log_path = log_file()
+    if not log_path.exists():
+        _echo(f"no log at {log_path}")
         return 1
     follow = "-f" in argv or "--follow" in argv
-    cmd = ["tail"] + (["-f"] if follow else ["-n", "200"]) + [str(LOG_FILE)]
+    cmd = ["tail"] + (["-f"] if follow else ["-n", "200"]) + [str(log_path)]
     return subprocess.run(cmd).returncode
 
 
@@ -309,9 +406,9 @@ def doctor(argv: list[str]) -> int:
             )
             check("pyserial + esptool importable", out.returncode == 0,
                   out.stdout.strip() or out.stderr.strip()[-120:])
-        check("launchd plist", LAUNCHD_PLIST.exists(), str(LAUNCHD_PLIST))
-        if LAUNCHD_PLIST.exists():
-            loaded = subprocess.run(["launchctl", "list", LAUNCHD_LABEL],
+        check("launchd plist", launchd_plist().exists(), str(launchd_plist()))
+        if launchd_plist().exists():
+            loaded = subprocess.run(["launchctl", "list", launchd_label()],
                                     capture_output=True, text=True)
             check("agent loaded", loaded.returncode == 0)
     else:

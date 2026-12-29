@@ -42,6 +42,7 @@ orch CLI
   orch serial flash <img> [--addr]  Flash firmware (works in the VM)
   orch serial backup <dest.bin>     Read flash to a file
   orch serial reset [--bootloader]  Reset, or enter download mode
+  orch serial --unit 2 <verb>       Same, against a second board (orch serial help)
   orch init [dir]                   Bootstrap project for Claude Code
   orch runner setup <owner>/<repo>  Register + install a self-hosted CI runner
   orch ignore <project>              Hide project from orch
