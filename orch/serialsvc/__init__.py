@@ -57,10 +57,12 @@ LAUNCHD_LABEL = "com.orch.serialsvc"
 _FALLBACK_SITES_ROOT = Path("/Users/joshuaodmark/Apps")
 
 CONFIG_DIR = Path.home() / ".config" / "orch"
+# Unit 1's state directory, which is also the base every other unit's is
+# derived from (``state_dir()``) and where the one shared venv lives.
 STATE_DIR = Path(
     os.environ.get("ORCH_SERIAL_STATE_DIR") or (Path.home() / ".orch" / "serial")
 ).expanduser()
-LOG_FILE = STATE_DIR / "serialsvc.log"
+LOG_FILE = STATE_DIR / "serialsvc.log"  # unit 1's; see ``log_file()``
 
 # The service's own virtualenv. pyserial and esptool live here rather than in
 # orch's dependency set: orch stays importable with nothing but the stdlib,
@@ -73,6 +75,23 @@ LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.pli
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_DATA_PORT = 4700
 DEFAULT_CONTROL_PORT = 4701
+
+# ── Units: one service process per board ───────────────────────────────────
+# Two identical boards (same VID:PID) cannot be told apart by anything but
+# their USB serial number, and one process owns exactly one tty. So a second
+# board gets a second copy of the same service -- "unit 2" -- with its own
+# ports, state directory, log, reset budget and launchd agent, pinned to its
+# board by serial number (``ORCH_SERIAL_SERIAL``). Unit 1 is what existed
+# before units did, and with nothing configured it is exactly that.
+#
+#   unit 1   data 4700  control 4701  ~/.orch/serial     com.orch.serialsvc
+#   unit 2   data 4710  control 4711  ~/.orch/serial-2   com.orch.serialsvc.2
+#
+# Clients pick a unit with ``--unit N`` or ``ORCH_SERIAL_UNIT=N``.
+DEFAULT_UNIT = 1
+UNIT_PORT_STRIDE = 10
+# How many units ``orch serial status`` looks for beyond the selected one.
+STATUS_PROBE_UNITS = 3
 
 # Idle/monitor baud. 115200 is the ESP-IDF console and ROM-loader default;
 # an application that reconfigures UART0 (ours drops to 9600 after boot)
@@ -180,12 +199,164 @@ def orch_pythonpath() -> str:
     return os.pathsep.join(str(p) for p in orch_path_entries())
 
 
-def bind() -> tuple[str, int, int]:
-    """(host, data_port, control_port) for the daemon's two listeners."""
+def unit() -> int:
+    """Which service unit this process is (server) or talks to (client)."""
+    raw = os.environ.get("ORCH_SERIAL_UNIT", "").strip()
+    try:
+        n = int(raw) if raw else DEFAULT_UNIT
+    except ValueError:
+        return DEFAULT_UNIT
+    return n if n >= 1 else DEFAULT_UNIT
+
+
+def parse_unit(raw: str) -> int:
+    """Strict form for the command line: a typo must not silently fall back
+    to unit 1 and flash or reset the other board."""
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"--unit wants a number >= 1, not {raw!r}")
+    if n < 1:
+        raise ValueError(f"--unit wants a number >= 1, not {raw!r}")
+    return n
+
+
+def _is_current(n: int | None) -> bool:
+    return n is None or n == unit()
+
+
+def state_dir(n: int | None = None) -> Path:
+    """Per-unit state (log, claim). Unit 1 keeps the historical directory;
+    unit N is its sibling ``<dir>-N``."""
+    n = unit() if n is None else n
+    if n == DEFAULT_UNIT:
+        return STATE_DIR
+    return STATE_DIR.with_name(f"{STATE_DIR.name}-{n}")
+
+
+def log_file(n: int | None = None) -> Path:
+    return state_dir(n) / "serialsvc.log"
+
+
+def launchd_label(n: int | None = None) -> str:
+    n = unit() if n is None else n
+    return LAUNCHD_LABEL if n == DEFAULT_UNIT else f"{LAUNCHD_LABEL}.{n}"
+
+
+def launchd_plist(n: int | None = None) -> Path:
+    return LAUNCHD_PLIST.with_name(f"{launchd_label(n)}.plist")
+
+
+# ── Pinning a board by USB serial number ───────────────────────────────────
+# For the ESP32's USB-Serial-JTAG the serial number is the chip's MAC, stable
+# across ports, reboots, flashes and re-enumeration -- unlike the /dev node,
+# which is keyed to the USB location, and unlike VID:PID, which two
+# identical boards share.
+
+
+def normalise_serial(raw: str | None) -> str:
+    """Comparison form of a USB serial number: case and the usual separators
+    do not count, so ``90:70:69:26:6C:70`` matches ``90706926 6c70``."""
+    if not raw:
+        return ""
+    return "".join(c for c in str(raw).lower() if c not in ":-. _")
+
+
+def serial_pin() -> str:
+    """This unit's pinned serial number (normalised), or "" when unpinned."""
+    return normalise_serial(os.environ.get("ORCH_SERIAL_SERIAL", "").strip())
+
+
+def select_device(devices: list[dict], *, serial: str = "",
+                  vidpid: str = "", exclude: frozenset[str] | set[str] = frozenset()
+                  ) -> dict | None:
+    """The device a unit owns, from ``list_devices()`` output.
+
+    - ``serial`` (normalised) pins the board: only a device with that serial
+      number matches, recognised adapter or not, and if it is absent the
+      answer is None -- never "some other board instead". This is what
+      re-enumeration after a reset resolves through, so a pinned unit finds
+      its own board again wherever it reappears.
+    - ``vidpid`` ("303a:1001") narrows further, as ``ORCH_SERIAL_VIDPID``
+      always has; on its own it is the first device with that identity.
+    - neither: the first recognised device, as before units existed, except
+      that boards ``exclude``d (pinned by another unit) are skipped, so an
+      unpinned unit 1 cannot take unit 2's board.
+    """
+    for dev in devices:
+        sn = normalise_serial(dev.get("serial_number"))
+        if serial:
+            if sn != serial:
+                continue
+        elif sn and sn in exclude:
+            continue
+        if vidpid:
+            if f"{dev.get('vid')}:{dev.get('pid')}" != vidpid:
+                continue
+        elif not serial and not dev.get("recognised"):
+            continue
+        return dev
+    return None
+
+
+def claims_dir() -> Path:
+    """Where each pinned unit records the serial number it owns, shared by
+    all units on the host."""
+    return STATE_DIR / "claims"
+
+
+def write_claim(n: int, serial_raw: str) -> None:
+    claims_dir().mkdir(parents=True, exist_ok=True)
+    (claims_dir() / f"unit-{n}").write_text(serial_raw.strip() + "\n")
+
+
+def remove_claim(n: int) -> None:
+    try:
+        (claims_dir() / f"unit-{n}").unlink()
+    except FileNotFoundError:
+        pass
+
+
+def claims() -> dict[int, str]:
+    """{unit: raw serial} for every pinned unit that has started."""
+    found: dict[int, str] = {}
+    try:
+        entries = list(claims_dir().iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("unit-"):
+            continue
+        try:
+            n = int(name[len("unit-"):])
+            value = entry.read_text().strip()
+        except (ValueError, OSError):
+            continue
+        if value:
+            found[n] = value
+    return found
+
+
+def claimed_by_others(n: int | None = None) -> frozenset[str]:
+    """Normalised serials pinned by units other than ``n``."""
+    n = unit() if n is None else n
+    return frozenset(normalise_serial(v) for u, v in claims().items() if u != n)
+
+
+def bind(n: int | None = None) -> tuple[str, int, int]:
+    """(host, data_port, control_port) for a unit's two listeners.
+
+    Port overrides in the environment belong to the current unit only; any
+    other unit is at its default ports.
+    """
+    n = unit() if n is None else n
+    current = _is_current(n)
     host = os.environ.get("ORCH_SERIAL_HOST", "").strip() or DEFAULT_HOST
+    offset = UNIT_PORT_STRIDE * (n - 1)
 
     def _port(var: str, default: int) -> int:
-        raw = os.environ.get(var, "").strip()
+        raw = os.environ.get(var, "").strip() if current else ""
         try:
             return int(raw) if raw else default
         except ValueError:
@@ -193,8 +364,8 @@ def bind() -> tuple[str, int, int]:
 
     return (
         host,
-        _port("ORCH_SERIAL_DATA_PORT", DEFAULT_DATA_PORT),
-        _port("ORCH_SERIAL_CONTROL_PORT", DEFAULT_CONTROL_PORT),
+        _port("ORCH_SERIAL_DATA_PORT", DEFAULT_DATA_PORT + offset),
+        _port("ORCH_SERIAL_CONTROL_PORT", DEFAULT_CONTROL_PORT + offset),
     )
 
 
@@ -234,17 +405,21 @@ def control_host() -> str:
     return DEFAULT_HOST if is_macos() else "host.lima.internal"
 
 
-def control_url() -> str:
-    _, _, port = bind()
-    raw = os.environ.get("ORCH_SERIAL_CONTROL_PORT_REMOTE", "").strip()
+def _remote_port(var: str, port: int, n: int | None) -> int:
+    raw = os.environ.get(var, "").strip() if _is_current(n) else ""
     try:
-        port = int(raw) if raw else port
+        return int(raw) if raw else port
     except ValueError:
-        pass
+        return port
+
+
+def control_url(n: int | None = None) -> str:
+    _, _, port = bind(n)
+    port = _remote_port("ORCH_SERIAL_CONTROL_PORT_REMOTE", port, n)
     return f"http://{control_host()}:{port}"
 
 
-def data_url() -> str:
+def data_url(n: int | None = None) -> str:
     """pyserial URL for the data plane, as seen by the caller.
 
     ``ign_set_control`` is not optional: without it a client's control-line
@@ -252,12 +427,8 @@ def data_url() -> str:
     sequential DTR/RTS transitions would knock the chip back into the
     application. Bootloader entry belongs to ``POST /download-mode``.
     """
-    _, port, _ = bind()
-    raw = os.environ.get("ORCH_SERIAL_DATA_PORT_REMOTE", "").strip()
-    try:
-        port = int(raw) if raw else port
-    except ValueError:
-        pass
+    _, port, _ = bind(n)
+    port = _remote_port("ORCH_SERIAL_DATA_PORT_REMOTE", port, n)
     return f"rfc2217://{control_host()}:{port}?ign_set_control"
 
 
@@ -270,7 +441,7 @@ def require_macos(command: str) -> None:
         f"the USB tty, neither of which exists inside the VM.\n\n"
         f"Run it in a terminal on the macOS host.\n\n"
         f"From the VM these work against {control_url()}:\n"
-        f"  orch serial status | devices | monitor | flash | reset | backup",
+        f"  orch serial [--unit N] status | devices | monitor | flash | reset | backup",
         file=sys.stderr,
     )
     raise SystemExit(2)

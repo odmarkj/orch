@@ -71,17 +71,25 @@ from esp_pylib.serial_reset import usb_jtag_bootloader_reset
 from . import (
     DEFAULT_BAUD,
     KNOWN_ADAPTERS,
-    LOG_FILE,
     NATIVE_USB_VENDORS,
-    STATE_DIR,
     USB_JTAG_VIDPID,
     bind,
+    claimed_by_others,
+    claims,
+    log_file,
+    normalise_serial,
     reenumerate_wait,
     reset_cooldown,
+    remove_claim,
+    select_device,
+    serial_pin,
     service_python,
     shared_roots,
     stale_read_grace,
+    state_dir,
     uf2,
+    unit,
+    write_claim,
 )
 
 log = logging.getLogger("serialsvc")
@@ -172,6 +180,8 @@ def resolve_device_info(preferred: str | None = None) -> dict | None:
     Identity beats path: ORCH_SERIAL_DEVICE may name a literal node, but the
     default is the first recognised USB-serial bridge, because the macOS node
     name embeds the USB location ID and changes when the cable moves ports.
+    ORCH_SERIAL_SERIAL pins one board by USB serial number, which is how two
+    units with identical boards each keep their own (see ``select_device``).
     """
     devices = list_devices()
     explicit = preferred or os.environ.get("ORCH_SERIAL_DEVICE", "").strip()
@@ -181,15 +191,13 @@ def resolve_device_info(preferred: str | None = None) -> dict | None:
         return next((d for d in devices if d["device"] == explicit),
                     {"device": explicit, "vid": None, "pid": None})
 
-    want = os.environ.get("ORCH_SERIAL_VIDPID", "").strip().lower()
-    for dev in devices:
-        if want:
-            if f"{dev['vid']}:{dev['pid']}" == want:
-                return dev
-            continue
-        if dev["recognised"]:
-            return dev
-    return None
+    pin = serial_pin()
+    return select_device(
+        devices,
+        serial=pin,
+        vidpid=os.environ.get("ORCH_SERIAL_VIDPID", "").strip().lower(),
+        exclude=frozenset() if pin else claimed_by_others(),
+    )
 
 
 def resolve_device(preferred: str | None = None) -> str | None:
@@ -213,11 +221,19 @@ def native_usb_device() -> str | None:
 
     Never ``resolve_device()``: with an ESP32 on a CH340 also attached, that
     can name the bridge, and opening a bridge toggles DTR -- a reset of the
-    wrong board, and on this rig a cellular re-attach.
+    wrong board, and on this rig a cellular re-attach. A unit pinned by
+    serial number only ever touches its own board; an unpinned one skips the
+    boards other units have pinned.
     """
+    pin = serial_pin()
+    others = frozenset() if pin else claimed_by_others()
     for dev in list_devices():
-        if dev["native_usb"]:
-            return dev["device"]
+        if not dev["native_usb"]:
+            continue
+        sn = normalise_serial(dev.get("serial_number"))
+        if (pin and sn != pin) or (not pin and sn and sn in others):
+            continue
+        return dev["device"]
     return None
 
 
@@ -266,10 +282,14 @@ class DeviceOwner:
 
     # -- open/close ---------------------------------------------------------
 
-    def device_path(self) -> str | None:
+    def device_info(self) -> dict | None:
         info = resolve_device_info()
         if info is not None:
             self.usb_jtag = is_usb_jtag_info(info)
+        return info
+
+    def device_path(self) -> str | None:
+        info = self.device_info()
         return info["device"] if info else None
 
     def _wait_for_device(self, timeout: float) -> str | None:
@@ -1100,7 +1120,8 @@ def make_control_handler(owner: DeviceOwner):
         # -- routes ---------------------------------------------------------
 
         def _status(self) -> dict:
-            path = owner.device_path()
+            info = owner.device_info()
+            path = info["device"] if info else None
             # A path existing is not the same question as the port actually
             # opening -- that's exactly the check that let a device swap
             # hide behind a permanently-green doctor/status. live_check()
@@ -1108,8 +1129,17 @@ def make_control_handler(owner: DeviceOwner):
             # touch of the handle already open), without disturbing an
             # in-progress flash/backup/chip.
             live_ok, live_detail = owner.live_check()
+            _, data_port, control_port = bind()
             return {
                 "ok": True,
+                "unit": unit(),
+                "data_port": data_port,
+                "control_port": control_port,
+                # What this unit is pinned to (as configured, "" = unpinned:
+                # first recognised device not pinned by another unit), and the
+                # serial number of the device it actually resolved.
+                "serial_pin": os.environ.get("ORCH_SERIAL_SERIAL", "").strip(),
+                "serial_number": (info or {}).get("serial_number"),
                 "device": path,
                 "attached": path is not None,
                 "port_live": live_ok,
@@ -1121,7 +1151,7 @@ def make_control_handler(owner: DeviceOwner):
                 "data_client_accepted": owner.accepting_data_clients(),
                 "last_flash": owner.last_flash,
                 "uf2_volumes": _volume_names(),
-                "log": str(LOG_FILE),
+                "log": str(log_file()),
             }
 
         def _flash(self, body: dict) -> tuple[int, dict]:
@@ -1237,9 +1267,18 @@ def make_control_handler(owner: DeviceOwner):
                 if route in ("/", "/status", "/healthz"):
                     return self._reply(200, self._status())
                 if route == "/devices":
+                    owned = owner.device_path()
+                    pinned = {normalise_serial(v): u
+                              for u, v in claims().items()}
+                    devices = list_devices()
+                    for dev in devices:
+                        dev["owned"] = dev["device"] == owned
+                        dev["pinned_by_unit"] = pinned.get(
+                            normalise_serial(dev.get("serial_number")))
                     return self._reply(200, {
                         "ok": True,
-                        "devices": list_devices(),
+                        "unit": unit(),
+                        "devices": devices,
                         # A board in its UF2 bootloader has no serial port;
                         # this is the only place it shows up.
                         "uf2_volumes": uf2.find_volumes(),
@@ -1332,12 +1371,32 @@ def make_control_handler(owner: DeviceOwner):
 # ── entry point ────────────────────────────────────────────────────────────
 
 
+def _record_claim() -> None:
+    """Publish (or withdraw) this unit's pin so an unpinned unit skips the
+    board. A file rather than config each unit must repeat: installing unit 2
+    then needs nothing changed on unit 1."""
+    me = unit()
+    raw = os.environ.get("ORCH_SERIAL_SERIAL", "").strip()
+    if not raw:
+        remove_claim(me)
+        return
+    write_claim(me, raw)
+    pin = normalise_serial(raw)
+    for other, value in claims().items():
+        if other != me and normalise_serial(value) == pin:
+            log.warning("unit %d is also pinned to serial %s -- two units "
+                        "must not own one board", other, raw)
+    log.info("pinned:  serial number %s", raw)
+
+
 def run() -> int:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state_dir().mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    log.info("unit:    %d", unit())
+    _record_claim()
     host, data_port, control_port = bind()
     baud = DEFAULT_BAUD
     raw = os.environ.get("ORCH_SERIAL_BAUD", "").strip()

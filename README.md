@@ -120,7 +120,7 @@ owns their lifecycle; projects consume them.
 | PostgreSQL 17 + pgvector | `:5432` | orch |
 | Redis 8 | `:6379` | orch |
 | Web fetch | `127.0.0.1:9876` | orch, backed by `~/Apps/web-fetch` |
-| USB serial device | host `127.0.0.1:4700` / `:4701` | orch (`orch serialsvc`, runs on the **host**) |
+| USB serial device | host `127.0.0.1:4700` / `:4701` (a second board: `:4710` / `:4711`) | orch (`orch serialsvc`, runs on the **host**) |
 
 **A project must not install a systemd unit for a shared port.** The fetch
 service spent four months being served by an untracked snapshot of an
@@ -156,6 +156,36 @@ Install once on the host: `orch serial install`. It provisions its own venv
 (pyserial + esptool, so orch keeps no new dependency), installs a launchd
 agent with `RunAtLoad`/`KeepAlive`, and comes back by itself after a reboot
 or a replug. The VM side needs nothing installed — the client is stdlib-only.
+
+**Two boards at once.** One service process owns one tty, and two identical
+boards (same VID:PID) differ only in their USB serial number — for an
+ESP32's USB-Serial-JTAG that is the chip's MAC, stable across ports, resets
+and flashes. So a second board gets a second copy of the service, *unit 2*,
+pinned to its board by serial number, with its own ports (`4710` data,
+`4711` control), state directory (`~/.orch/serial-2`), log, reset budget and
+launchd agent (`com.orch.serialsvc.2`). The two share nothing but the venv.
+On the host, with both boards plugged in:
+
+```bash
+orch serial devices                                  # read the serial numbers
+orch serial install --serial 90:70:69:26:71:20       # pin unit 1 (recommended)
+orch serial install --unit 2 --serial 90:70:69:26:6C:70
+orch serial status                                   # which board each unit owns
+```
+
+Every verb then takes `--unit 2` (or `ORCH_SERIAL_UNIT=2`); without it, unit
+1, exactly as before. From the VM unit 2's console is
+`rfc2217://host.lima.internal:4710?ign_set_control` — reachable the same way
+as 4700, since Lima forwards `host.lima.internal` to the host's loopback for
+any port. A pinned unit finds its board again by serial number after every
+reset or re-enumeration and never falls back to another board; the match
+ignores case and `:`/`-` separators (`ORCH_SERIAL_SERIAL` is the same
+setting as an environment variable). A pin survives a reinstall
+(`--serial any` clears it), unit 2 refuses to install unpinned, and an
+unpinned unit 1 skips any board another unit has pinned (each pinned unit
+records its serial in `~/.orch/serial/claims/` when it starts). UF2
+bootloader drives carry no serial number, so flash a UF2 board with only
+that board in its bootloader. `orch serial uninstall --unit 2` removes unit 2.
 
 **Shipping a merged serialsvc source fix is not `orch serial install
 --upgrade`.** That flag only upgrades the pyserial/esptool packages inside

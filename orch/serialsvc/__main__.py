@@ -8,6 +8,7 @@ VM, which is the property that lets a VM session do the whole job.
 
 from __future__ import annotations
 
+import os
 import sys
 
 USAGE = """\
@@ -44,11 +45,63 @@ drive; a running CircuitPython/Arduino board is rebooted into it first.
 
 Every reset is rate-limited (default 60s); on hardware that attaches to a
 cellular network a reset is expensive. --force overrides.
+
+Two boards at once (units). Each board gets its own copy of the service --
+own ports, state dir, log, reset budget and launchd agent -- pinned to its
+board by USB serial number, so it finds that board again after every flash
+or reset and never picks up the other one. Any verb above takes --unit N
+(or ORCH_SERIAL_UNIT=N); without it, unit 1, exactly as before.
+
+    unit 1   rfc2217 :4700  control :4701   ~/.orch/serial     com.orch.serialsvc
+    unit 2   rfc2217 :4710  control :4711   ~/.orch/serial-2   com.orch.serialsvc.2
+
+  On the host, with both boards plugged in:
+    orch serial devices                              # read the serial numbers
+    orch serial install --serial 90:70:69:26:71:20   # pin unit 1 (recommended)
+    orch serial install --unit 2 --serial 90:70:69:26:6C:70
+    orch serial status                               # says which board each unit owns
+
+  From the VM: orch serial --unit 2 monitor, or the console directly at
+  rfc2217://host.lima.internal:4710?ign_set_control. The serial number is
+  matched ignoring case and ':'/'-' separators; a pin survives a reinstall
+  (--serial any clears it). An unpinned unit 1 skips any board another unit
+  has pinned. UF2 drives are not pinned: flash a UF2 board with only that
+  board in its bootloader.
 """
+
+
+def _take_unit(argv: list[str]) -> list[str]:
+    """Strip ``--unit N`` / ``--unit=N`` from anywhere in argv and select
+    that unit for this process. Done through the environment because every
+    address and path (``bind()``, ``state_dir()``, ``launchd_label()``) reads
+    it, on the host and in the VM alike."""
+    from . import parse_unit
+
+    out, i = [], 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--unit":
+            if i + 1 >= len(argv):
+                raise ValueError("--unit wants a number")
+            os.environ["ORCH_SERIAL_UNIT"] = str(parse_unit(argv[i + 1]))
+            i += 2
+            continue
+        if arg.startswith("--unit="):
+            os.environ["ORCH_SERIAL_UNIT"] = str(parse_unit(arg.split("=", 1)[1]))
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        argv = _take_unit(argv)
+    except ValueError as e:
+        print(f"orch serial: {e}", file=sys.stderr)
+        return 2
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0
